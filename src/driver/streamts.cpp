@@ -58,10 +58,6 @@
 #include <driver/streamts.h>
 #include <driver/record.h>
 #include <driver/streamformat.h>
-#ifdef HAVE_SOFTCSA
-#include <driver/softcsa/softcsa_config.h>
-#include <driver/softcsa/softcsa_manager.h>
-#endif
 #include <driver/genpsi.h>
 #include <system/set_threadname.h>
 #include <gui/movieplayer.h>
@@ -96,9 +92,6 @@ CStreamInstance::CStreamInstance(int clientfd, t_channel_id chid, stream_pids_t 
 	buf = NULL;
 	frontend = NULL;
 	is_e2_stream = false;
-#ifdef HAVE_SOFTCSA
-	softcsa_stream_handle = 0;
-#endif
 }
 
 CStreamInstance::~CStreamInstance()
@@ -276,29 +269,6 @@ void CStreamInstance::run()
 	//CZapit::getInstance()->SetRecordMode(true);
 #endif
 
-	bool use_softcsa_path = false;
-#ifdef HAVE_SOFTCSA
-	if (!is_e2_stream &&
-	    CSoftCSAManager::getInstance()->hasRegisteredSession(
-	        channel_id, SOFTCSA_SESSION_STREAM)) {
-		auto on_data = [this](const uint8_t *data, int len) {
-			this->Send((ssize_t)len, (unsigned char *)data);
-		};
-		/* No descrmode within the timeout means HW descrambling; fall
-		 * back to dmx->Read for the descrambled TS. Window is tunable
-		 * via start_timeout_ms in softcsa.conf. The returned handle
-		 * scopes the stop path to this CStreamInstance's StreamOutput. */
-		softcsa_stream_handle = CSoftCSAManager::getInstance()->waitForStreamStart(
-			channel_id, on_data,
-			CSoftCSAConfig::getInstance()->startTimeoutMs());
-		use_softcsa_path = (softcsa_stream_handle != 0);
-	}
-#endif
-
-	if (use_softcsa_path) {
-		while (running)
-			usleep(100000);
-	} else {
 		stream_pids_t::iterator it = pids.begin();
 		printf("CStreamInstance::run: add pid 0x%04x\n", *it);
 		dmx->pesFilter(*it);
@@ -313,7 +283,6 @@ void CStreamInstance::run()
 			if (r > 0)
 				Send(r);
 		}
-	}
 
 	if (is_e2_stream)
 	{
@@ -323,25 +292,6 @@ void CStreamInstance::run()
 	else
 		CCamManager::getInstance()->Stop(channel_id, CCamManager::STREAM);
 
-#ifdef HAVE_SOFTCSA
-	/* Stop if a session was registered, even when we never entered the
-	 * SoftCSA path: capmt registers unconditionally for scrambled
-	 * non-CI channels, and the external slot bookkeeping must be
-	 * released. Per-stream teardown: pass our handle so a parallel
-	 * stream on the same channel keeps its pipe + consumer + dvbapi
-	 * subscription. A zero handle (we never entered the SoftCSA path)
-	 * falls through to session-wide teardown because no StreamOutput
-	 * exists for us. */
-	if (CSoftCSAManager::getInstance()->hasRegisteredSession(
-	        channel_id, SOFTCSA_SESSION_STREAM)) {
-		CZapitChannel *str_ch = CServiceManager::getInstance()->FindChannel(channel_id);
-		SoftCSAStopResult sr = CSoftCSAManager::getInstance()->stopSession(
-			channel_id, SOFTCSA_SESSION_STREAM, -1 /*record_fd*/, softcsa_stream_handle);
-		for (auto &sn : sr.dvbapi_stops)
-			sendDvbapiSessionStop(str_ch, sn.session_id, sn.capmt_demux, sn.capmt_ca_mask);
-		softcsa_stream_handle = 0;
-	}
-#endif
 
 #if HAVE_ARM_HARDWARE || HAVE_MIPS_HARDWARE
 	if(frontend)
