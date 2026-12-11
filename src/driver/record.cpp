@@ -69,10 +69,6 @@
 #include <coreapi/archive.h>
 #include <coreapi/base/messagebridge.h>
 
-#ifdef HAVE_SOFTCSA
-#include <driver/softcsa/softcsa_config.h>
-#include <driver/softcsa/softcsa_manager.h>
-#endif
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -176,21 +172,11 @@ CRecordInstance::CRecordInstance(const CTimerd::RecordingInfo * const eventinfo,
 	cMovieInfo = new CMovieInfo();
 	recMovieInfo = new MI_MOVIE_INFO();
 	record = NULL;
-#ifdef HAVE_SOFTCSA
-	softcsa_record = false;
-	softcsa_fd = -1;
-#endif
 	rec_stop_msg = g_Locale->getText(LOCALE_RECORDING_STOP);
 }
 
 CRecordInstance::~CRecordInstance()
 {
-#ifdef HAVE_SOFTCSA
-	if (softcsa_fd >= 0) {
-		close(softcsa_fd);
-		softcsa_fd = -1;
-	}
-#endif
 	allpids.APIDs.clear();
 	recMovieInfo->audioPids.clear();
 	delete recMovieInfo;
@@ -462,56 +448,6 @@ record_error_msg_t CRecordInstance::Start(CZapitChannel * channel)
 		apids[numpids++] = allpids.PIDs.pmtpid;
 #endif
 
-#ifdef HAVE_SOFTCSA
-	/* Scrambled non-CI channels register with OSCam via dvbapi v3.
-	 * If runtime config denied the channel, the session is passive and
-	 * the wait is skipped. On timeout or passive: fall through to cRecord. */
-	if (channel->scrambled && !channel->bUseCI) {
-		printf("CRecordInstance::Start: trying SoftCSA for channel %llx\n",
-		       (unsigned long long)channel->getChannelID());
-
-		if (!autoshift)
-			CFEManager::getInstance()->lockFrontend(frontend, channel);
-
-		start_time = time(0);
-
-		CCamManager::getInstance()->Start(channel->getChannelID(), CCamManager::RECORD);
-
-		if (CSoftCSAManager::getInstance()->waitForRecordStart(
-				channel->getChannelID(), fd,
-				CSoftCSAConfig::getInstance()->startTimeoutMs())) {
-			printf("CRecordInstance::Start: SoftCSA recording started\n");
-			softcsa_record = true;
-			softcsa_fd = fd;
-			WaitRecMsg(msg_start_time, 2);
-			hintBox.hide();
-			return RECORD_OK;
-		}
-
-		/* waitForRecordStart returned false: either passive (config
-		 * denied) or OSCam never announced CSA-ALT in time. Undo the
-		 * SoftCSA side effects so cRecord can redo lockFrontend +
-		 * CCamManager::Start cleanly. */
-		uint32_t sid = CSoftCSAManager::getInstance()->getSessionId(
-			channel->getChannelID(), SOFTCSA_SESSION_RECORD);
-		bool was_passive = sid
-			&& CSoftCSAManager::getInstance()->isPassiveSession(sid);
-		printf("CRecordInstance::Start: %s, falling back to cRecord\n",
-		       was_passive ? "passive session" : "SoftCSA timeout");
-
-		/* Rollback: pass our local fd so only the RecordOutput just
-		 * created for us is torn down; sibling recordings on the same
-		 * channel keep their outputs. */
-		SoftCSAStopResult sr = CSoftCSAManager::getInstance()->stopSession(
-			channel->getChannelID(), SOFTCSA_SESSION_RECORD, fd);
-		for (auto &sn : sr.dvbapi_stops)
-			sendDvbapiSessionStop(channel, sn.session_id, sn.capmt_demux, sn.capmt_ca_mask);
-
-		CCamManager::getInstance()->Stop(channel->getChannelID(), CCamManager::RECORD);
-		if (!autoshift)
-			CFEManager::getInstance()->unlockFrontend(frontend);
-	}
-#endif
 
 	if (record == NULL)
 	{
@@ -575,27 +511,6 @@ bool CRecordInstance::Stop(bool remove_event)
 	printf("%s: file %s.ts\n", __FUNCTION__, filename);
 	SaveXml();
 
-#ifdef HAVE_SOFTCSA
-	if (softcsa_record) {
-		printf("%s: stopping SoftCSA recording for channel %" PRIx64 "\n", __func__, channel_id);
-		/* stopSession joins the consumer before returning; close the
-		 * recording fd afterwards so the consumer cannot write into a
-		 * kernel-recycled fd slot. */
-		CZapitChannel *rec_ch = CServiceManager::getInstance()->FindChannel(channel_id);
-		/* Per-recording teardown: pass our softcsa_fd so a parallel
-		 * recording on the same channel keeps its pipe + consumer +
-		 * dvbapi subscription. Session-wide teardown only runs when
-		 * the last RecordOutput stops. */
-		SoftCSAStopResult sr = CSoftCSAManager::getInstance()->stopSession(channel_id, SOFTCSA_SESSION_RECORD, softcsa_fd);
-		for (auto &sn : sr.dvbapi_stops)
-			sendDvbapiSessionStop(rec_ch, sn.session_id, sn.capmt_demux, sn.capmt_ca_mask);
-		if (softcsa_fd >= 0) {
-			close(softcsa_fd);
-			softcsa_fd = -1;
-		}
-		softcsa_record = false;
-	} else
-#endif
 	{
 		/* Stop do close fd - if started */
 		record->Stop();
@@ -668,22 +583,7 @@ bool CRecordInstance::Update()
 				apids[numpids++] = it->apid;
 			}
 
-#ifdef HAVE_SOFTCSA
-			/* SoftCSA recordings keep record == NULL by design (Start
-			 * returns RECORD_OK on the SoftCSA path before allocating
-			 * a HAL cRecord). The new audio PID is forwarded to the
-			 * tap-reader filter set by CSoftCSAManager::replaceSessionPids
-			 * inside handlePmtUpdateInPlace; no HAL AddPid is needed and
-			 * calling it here NULL-derefs in cRecord::AddPid.
-			 *
-			 * Belt-and-suspenders: also tolerate record == NULL outside
-			 * the softcsa_record case (defensive against future Stop /
-			 * lifecycle races). */
-			if (!softcsa_record && record)
-				record->AddPid(it->apid);
-#else
 			record->AddPid(it->apid);
-#endif
 			for(unsigned int i = 0; i < allpids.APIDs.size(); i++) {
 				if(allpids.APIDs[i].pid == it->apid) {
 					AUDIO_PIDS audio_pids;
