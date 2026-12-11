@@ -80,14 +80,6 @@
 #include <neutrino.h>
 #include <gui/osd_helpers.h>
 
-#ifdef HAVE_SOFTCSA
-#include <functional>
-#include "dvbapi_client.h"
-#include <driver/softcsa/softcsa_manager.h>
-#include <driver/softcsa/softcsa_config.h>
-#include <dmx_hal.h>
-extern void CCamManager_SetDvbApiClient(CDvbApiClient *client);
-#endif
 #include <coreapi/box/apply_video.h>
 #include <coreapi/box/mode43.h>
 
@@ -122,106 +114,6 @@ extern cDemux * pipAudioDemux[3];
 
 cDemux *pcrDemux = NULL;
 
-#ifdef HAVE_SOFTCSA
-/* Decoder-fed demuxes used while a SoftCSA session is active. They are
- * constructed against the DVR loopback unit (>= 4) so HAL pesFilter's
- * default switch branch routes them to decoder slot 0. The original
- * videoDemux/audioDemux/pcrDemux globals stay alive throughout, just
- * with their filters DMX_STOP'd so only one feeder per pes_type is
- * active at any time. */
-static cDemux *softcsa_videoDemux = NULL;
-static cDemux *softcsa_audioDemux = NULL;
-static cDemux *softcsa_pcrDemux = NULL;
-/* -1 = not yet created; otherwise the dvr_demux_unit the softcsa_*Demux
- * are bound to. Lets same-unit rebinds skip the close+reopen cycle that
- * trips the BCM e4hd NEXUS_PidChannel_Close NULL deref under load. */
-static int softcsa_dvr_demux_unit = -1;
-
-/* Snapshot of CZapitChannel fields that the in-place PMT-update handler
- * diffs across CPmt::ParseFromBuffer. Lets the handler restore the
- * pre-state on hard-fail so the legacy ZapIt(force)|SendPMT(true)
- * fallback in the caller starts from a clean channel object. */
-struct PmtSnapshot {
-	uint8_t  pmt_version;
-	uint16_t vpid;
-	uint16_t apid;
-	uint16_t pcr;
-	int      video_type;
-	int      audio_type;
-	std::set<uint16_t> ecm_pids;     /* ECM PIDs (CA_PIDs) from CAPMT */
-	std::set<uint16_t> all_pids;     /* VPID + APID + PCR + ECM PIDs (vendor tap-set) */
-};
-
-static PmtSnapshot snapshotChannel(CZapitChannel *ch)
-{
-	PmtSnapshot s = {};
-	if (!ch)
-		return s;
-	s.pmt_version = ch->getPmtVersion();
-	s.vpid        = ch->getVideoPid();
-	s.apid        = ch->getAudioPid();
-	s.pcr         = ch->getPcrPid();
-	s.video_type  = ch->type;
-	CZapitAudioChannel *ac = ch->getAudioChannel();
-	s.audio_type  = ac ? ac->audioChannelType : 0;
-
-	/* capids holds CA-PIDs (= ECM-PIDs) populated by CPmt::ParseInternal
-	 * via MakeCAPids. Channel state is non-null even pre-Parse: snapshot
-	 * what's there. */
-	for (int p : ch->capids)
-		s.ecm_pids.insert((uint16_t)p);
-
-	if (s.vpid) s.all_pids.insert(s.vpid);
-	if (s.apid) s.all_pids.insert(s.apid);
-	if (s.pcr && s.pcr != 0x1FFF) s.all_pids.insert(s.pcr);
-	for (uint16_t e : s.ecm_pids)
-		s.all_pids.insert(e);
-
-	/* Auxiliary tracks: every audio variant in the PMT, plus subtitles
-	 * and the teletext carrier. getAudioPid() / s.apid only carry the
-	 * currently-selected track; sport channels and Sky films routinely
-	 * add a 2nd audio mid-broadcast (different commentary, audio
-	 * description, original-language). Subtitle and teletext PIDs can
-	 * also be added at programme boundaries. Without these, the
-	 * tap-reader filter set stays at the old PIDs and the recording
-	 * misses the new tracks. */
-	uint8_t aud_count = ch->getAudioChannelCount();
-	for (uint8_t i = 0; i < aud_count; i++) {
-		CZapitAudioChannel *track = ch->getAudioChannel(i);
-		if (track && track->pid)
-			s.all_pids.insert(track->pid);
-	}
-	size_t sub_count = ch->getSubtitleCount();
-	for (size_t i = 0; i < sub_count; i++) {
-		CZapitAbsSub *sub = ch->getChannelSub((int)i);
-		if (sub && sub->pId)
-			s.all_pids.insert(sub->pId);
-	}
-	if (uint16_t ttx = ch->getTeletextPid())
-		s.all_pids.insert(ttx);
-
-	return s;
-}
-
-static void restoreChannel(CZapitChannel *ch, const PmtSnapshot &s)
-{
-	if (!ch)
-		return;
-	ch->setPmtVersion(s.pmt_version);
-	ch->setVideoPid(s.vpid);
-	ch->setAudioPid(s.apid);
-	ch->setPcrPid(s.pcr);
-	ch->capids.clear();
-	for (uint16_t p : s.ecm_pids)
-		ch->capids.insert((int)p);
-	/* type, audio_type, camap and scrambled are not restored. They are
-	 * needed only for the codec-change/scrambled comparison before
-	 * commit; on hard-fail we return false and the caller's fallback
-	 * runs pmt.Parse(current_channel) which overwrites all those fields
-	 * anyway. Restoring vpid/apid/pcr/version/capids is sufficient for
-	 * a clean fallback handoff. */
-}
-#endif
 
 /* the map which stores the wanted cable/satellites */
 scan_list_t scanProviders;
@@ -811,9 +703,6 @@ bool CZapit::ZapIt(const t_channel_id channel_id, bool forupdate, bool startplay
 	bool transponder_change = false;
 	bool failed = false;
 	CZapitChannel* newchannel;
-#ifdef HAVE_SOFTCSA
-	OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> _zlock(zapit_mutex);
-#endif
 	abort_zapit = 0;
 	if((newchannel = CServiceManager::getInstance()->FindChannel(channel_id, &current_is_nvod)) == NULL) {
 		INFO("channel_id " PRINTF_CHANNEL_ID_TYPE " not found", channel_id);
@@ -838,19 +727,6 @@ bool CZapit::ZapIt(const t_channel_id channel_id, bool forupdate, bool startplay
 		}
 
 		if (!IS_WEBCHAN(live_channel_id)) {
-#ifdef HAVE_SOFTCSA
-			/* Mirror StopPlayBack pairing: without stopSession the LIVE
-			 * session stays alive across the WebTV detour. On return the
-			 * reuse-path in registerSession then matches and skips the live
-			 * bring-up, leaving the decoder bound to the scrambled FRONT
-			 * demux instead of the DVR tap. */
-			if (current_channel) {
-				SoftCSAStopResult sr = CSoftCSAManager::getInstance()->stopSession(
-					current_channel->getChannelID(), SOFTCSA_SESSION_LIVE);
-				for (auto &sn : sr.dvbapi_stops)
-					sendDvbapiSessionStop(current_channel, sn.session_id, sn.capmt_demux, sn.capmt_ca_mask);
-			}
-#endif
 			CCamManager::getInstance()->Stop(live_channel_id, CCamManager::PLAY);
 		}
 
@@ -983,20 +859,6 @@ bool CZapit::ZapIt(const t_channel_id channel_id, bool forupdate, bool startplay
 
 	SendPMT(forupdate);
 
-#ifdef HAVE_SOFTCSA
-	/* Same-mask sibling-attach: when a STREAM/RECORD already runs on
-	 * this channel and capmt took the same-mask branch (sendCaPmt
-	 * skipped), OSCam will never emit onDescrMode for the new LIVE
-	 * session_id. Attach directly: the engine is shared via tap and
-	 * the sibling already keyed it. -1 from cloneAndStartLive means
-	 * no sibling -- onDescrMode will attach later. */
-	if (current_channel->scrambled && !current_channel->bUseCI) {
-		uint32_t live_sid = CSoftCSAManager::getInstance()->getSessionId(
-			current_channel->getChannelID(), SOFTCSA_SESSION_LIVE);
-		if (live_sid && !CSoftCSAManager::getInstance()->isPassiveSession(live_sid))
-			CSoftCSAManager::getInstance()->cloneAndStartLive(live_sid, 0);
-	}
-#endif
 
 	//play:
 	int caid = 1;
@@ -1075,12 +937,6 @@ bool CZapit::StopPip(int pip)
 
 	if (pip_channel_id[pip]) {
 		INFO("[pip %d] stop %llx", pip, pip_channel_id[pip]);
-#ifdef HAVE_SOFTCSA
-		CZapitChannel *pip_ch = CServiceManager::getInstance()->FindChannel(pip_channel_id[pip]);
-		SoftCSAStopResult sr = CSoftCSAManager::getInstance()->stopSession(pip_channel_id[pip], SOFTCSA_SESSION_PIP);
-		for (auto &sn : sr.dvbapi_stops)
-			sendDvbapiSessionStop(pip_ch, sn.session_id, sn.capmt_demux, sn.capmt_ca_mask);
-#endif
 		CCamManager::getInstance()->Stop(pip_channel_id[pip], CCamManager::PIP);
 		pip_fe[pip] = NULL;
 		pip_channel_id[pip] = 0;
@@ -1225,18 +1081,6 @@ bool CZapit::StartPip(const t_channel_id channel_id, int pip)
 
 	CCamManager::getInstance()->Start(newchannel->getChannelID(), CCamManager::PIP);
 
-#ifdef HAVE_SOFTCSA
-	/* Same-channel CSA-ALT PiP: a sibling already runs, so attach the
-	 * PiP decoder via DVR-loopback now (OSCam dedup-skips onDescrMode).
-	 * No-sibling cases fall through to the normal onDescrMode path
-	 * once the fresh CAPMT goes out. */
-	if (newchannel->scrambled && !newchannel->bUseCI) {
-		uint32_t pip_sid = CSoftCSAManager::getInstance()->getSessionId(
-			newchannel->getChannelID(), SOFTCSA_SESSION_PIP);
-		if (pip_sid && !CSoftCSAManager::getInstance()->isPassiveSession(pip_sid))
-			CSoftCSAManager::getInstance()->cloneAndStartPip(pip_sid, pip + 1);
-	}
-#endif
 
 	return true;
 }
@@ -1551,14 +1395,6 @@ bool CZapit::ChangeAudioPid(uint8_t index)
 	if (!current_channel)
 		return false;
 
-#ifdef HAVE_SOFTCSA
-	/* zapit_mutex serializes against softcsaRebindDecoderToDvrDemux,
-	 * which deletes and recreates softcsa_audioDemux from the dvbapi
-	 * onDescrMode/startLive thread. Without this lock, picking
-	 * softcsa_audioDemux via isDecoderDvrBound and then dereferencing
-	 * it races with rebuild_demuxes' delete + reassign. */
-	OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> _zlock(zapit_mutex);
-#endif
 
 	/* restarting the decoder while `playing` is false desyncs state --
 	 * StopPlayBack would then early-return and the next StartPlayBack
@@ -1574,16 +1410,7 @@ bool CZapit::ChangeAudioPid(uint8_t index)
 		return true;
 	}
 
-	/* When a SoftCSA LIVE attachment is bound to the main decoder, the
-	 * decoder is fed by softcsa_audioDemux on the dvr-loopback unit;
-	 * audioDemux (FRONT-bound) is paused. Operating on audioDemux would
-	 * leave the old PID on softcsa_audioDemux and the audio track does
-	 * not change. */
 	cDemux *adx = audioDemux;
-#ifdef HAVE_SOFTCSA
-	if (CSoftCSAManager::getInstance()->isDecoderDvrBound(0) && softcsa_audioDemux)
-		adx = softcsa_audioDemux;
-#endif
 
 	/* stop demux filter */
 	if (adx->Stop() == false)
@@ -2908,9 +2735,6 @@ CZapitChannel * CZapit::GetCurrentChannel()
 bool CZapit::StartPlayBack(CZapitChannel *thisChannel)
 {
 	INFO("standby %d playing %d forced %d", standby, playing, playbackStopForced);
-#ifdef HAVE_SOFTCSA
-	OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> _zlock(zapit_mutex);
-#endif
 	if(!thisChannel)
 		thisChannel = current_channel;
 
@@ -2992,515 +2816,10 @@ bool CZapit::StartPlayBack(CZapitChannel *thisChannel)
 	return true;
 }
 
-#ifdef HAVE_SOFTCSA
-/* Activate the DVR loopback: stop the live decoder filters, install
- * fresh softcsa_*Demux on dvr_demux_unit (where the manager already
- * set DMX_SOURCE_DVR<n>), reapply PIDs, restart decoders. */
-int CZapit::softcsaRebindDecoderToDvrDemux(int decoder_index, int adapter, int dvr_demux_unit,
-                                           std::function<void(int, int)> ready_for_data)
-{
-	OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> _zlock(zapit_mutex);
-
-	if (adapter != 0)
-		printf("[softcsa] softcsaRebindDecoderToDvrDemux: adapter=%d != 0, proceeding anyway\n", adapter);
-
-	if (decoder_index == 0) {
-		if (!current_channel) {
-			printf("[softcsa] softcsaRebindDecoderToDvrDemux: no current_channel\n");
-			return -1;
-		}
-
-		videoDecoder->Stop(false);
-		audioDecoder->Stop();
-
-		/* Stop the original front-bound filters so only the SoftCSA
-		 * filters feed the decoder slot for video0/audio0/pcr0. The
-		 * cDemux pointers stay alive; non-zapit readers (settings,
-		 * radio, gui helpers) keep dereferencing valid objects. */
-		videoDemux->Stop();
-		audioDemux->Stop();
-		pcrDemux->Stop();
-
-		unsigned short pcr_pid   = current_channel->getPcrPid();
-		unsigned short audio_pid = current_channel->getAudioPid();
-		unsigned short video_pid = (currentMode & TV_MODE) ? current_channel->getVideoPid() : 0;
-
-		if (video_pid && (pcr_pid == 0x1FFF))
-			pcr_pid = video_pid;
-
-		/* SoftCSA decode demuxes on cDemux unit dvr_demux_unit (>= 4).
-		 * HAL pesFilter's default switch branch routes num >= 4 to
-		 * DMX_PES_VIDEO0 / AUDIO0 / PCR0, so decoder slot 0 is fed.
-		 * Identity-map dmx_source[dvr_demux_unit] = dvr_demux_unit so
-		 * HAL _open(num=dvr_demux_unit) actually opens the matching
-		 * physical /dev/dvb/.../demux<dvr_demux_unit> -- without this
-		 * the default dmx_source[N>=4]=0 makes _open hit demux0. No
-		 * collision: nothing else allocates a cDemux on this unit.
-		 *
-		 * markSourceInitialized tells the HAL that the device-source
-		 * for this unit is already configured (dvr_demux_slot set
-		 * DMX_SOURCE_DVR<n> via raw ioctl). Without it, HAL _open
-		 * would try DMX_SET_SOURCE = FRONT0+unit, which fails on
-		 * single-tuner boxes and risks clobbering the DVR binding. */
-		cDemux::markSourceInitialized(dvr_demux_unit);
-		cDemux::SetSource(dvr_demux_unit, dvr_demux_unit);
-
-		/* Reuse cDemux objects on same-unit rebind; mirrors the lazy-
-		 * create pattern of pipVideoDemux/pipAudioDemux. If pesFilter
-		 * fails on the reused fd (HAL state drift after Stop+filter
-		 * cycle), fall back to destroy+recreate as a safety net so
-		 * Sky->Sky zaps cannot brick on stale fd state. */
-		auto rebuild_demuxes = [&]() {
-			if (softcsa_videoDemux) { softcsa_videoDemux->Stop(); delete softcsa_videoDemux; softcsa_videoDemux = NULL; }
-			if (softcsa_audioDemux) { softcsa_audioDemux->Stop(); delete softcsa_audioDemux; softcsa_audioDemux = NULL; }
-			if (softcsa_pcrDemux)   { softcsa_pcrDemux->Stop();   delete softcsa_pcrDemux;   softcsa_pcrDemux   = NULL; }
-			softcsa_videoDemux = new cDemux(dvr_demux_unit);
-			softcsa_videoDemux->Open(DMX_VIDEO_CHANNEL);
-			softcsa_pcrDemux = new cDemux(dvr_demux_unit);
-			softcsa_pcrDemux->Open(DMX_PCR_ONLY_CHANNEL, softcsa_videoDemux->getBuffer());
-			softcsa_audioDemux = new cDemux(dvr_demux_unit);
-			softcsa_audioDemux->Open(DMX_AUDIO_CHANNEL);
-		};
-		bool reused = (softcsa_dvr_demux_unit == dvr_demux_unit)
-			&& softcsa_videoDemux && softcsa_audioDemux && softcsa_pcrDemux;
-		if (!reused) {
-			rebuild_demuxes();
-		} else {
-			softcsa_videoDemux->Stop();
-			softcsa_audioDemux->Stop();
-			softcsa_pcrDemux->Stop();
-		}
-		softcsa_dvr_demux_unit = dvr_demux_unit;
-
-		videoDecoder->SetStreamType((VIDEO_FORMAT)current_channel->type);
-		bool filter_ok = true;
-		if (pcr_pid && !softcsa_pcrDemux->pesFilter(pcr_pid))     filter_ok = false;
-		if (audio_pid && !softcsa_audioDemux->pesFilter(audio_pid)) filter_ok = false;
-		if (video_pid && !softcsa_videoDemux->pesFilter(video_pid)) filter_ok = false;
-		if (!filter_ok && reused) {
-			/* Only retry once and only if the failure was on reused
-			 * fds. A failure on freshly-Open()d fds would indicate a
-			 * deeper driver issue that another rebuild cannot heal. */
-			printf("[softcsa] softcsaRebindDecoderToDvrDemux: pesFilter failed on reused fds, rebuilding\n");
-			rebuild_demuxes();
-			if (pcr_pid)   softcsa_pcrDemux->pesFilter(pcr_pid);
-			if (audio_pid) softcsa_audioDemux->pesFilter(audio_pid);
-			if (video_pid) softcsa_videoDemux->pesFilter(video_pid);
-		} else if (!filter_ok) {
-			printf("[softcsa] softcsaRebindDecoderToDvrDemux: pesFilter failed on fresh fds (driver issue)\n");
-		}
-
-		/* No explicit DMX_SET_SOURCE on the decoder fds: dvr_demux_slot
-		 * already set DVR<unit> on the device-node and the kernel
-		 * preserves it across fd cycles. */
-		printf("[softcsa] softcsaRebindDecoderToDvrDemux: decode demux%d (vfd=%d afd=%d pfd=%d) src=DVR%d pids v=0x%04x a=0x%04x p=0x%04x\n",
-		       dvr_demux_unit,
-		       softcsa_videoDemux->getFD(),
-		       softcsa_audioDemux->getFD(),
-		       softcsa_pcrDemux->getFD(),
-		       dvr_demux_unit, video_pid, audio_pid, pcr_pid);
-
-		/* Decode-demux ringbuffer: HAL default 64 KB underflows on
-		 * H.264 peak bitrate via dvr-loopback. */
-		unsigned long bufsz = 1024 * 1024;
-		if (softcsa_videoDemux->getFD() >= 0)
-			ioctl(softcsa_videoDemux->getFD(), DMX_SET_BUFFER_SIZE, bufsz);
-		if (softcsa_audioDemux->getFD() >= 0)
-			ioctl(softcsa_audioDemux->getFD(), DMX_SET_BUFFER_SIZE, bufsz);
-		if (softcsa_pcrDemux->getFD() >= 0)
-			ioctl(softcsa_pcrDemux->getFD(), DMX_SET_BUFFER_SIZE, bufsz);
-
-		/* Hand off to the caller: start the tap reader so the engine
-		 * produces output, then optionally wait for the first byte and
-		 * a buffer-fill sleep before binding the hardware decoder.
-		 * zapit_mutex stays locked throughout, blocking concurrent zaps. */
-		if (ready_for_data)
-			ready_for_data(adapter, dvr_demux_unit);
-
-		if (pcr_pid)   softcsa_pcrDemux->Start();
-		if (audio_pid) {
-			SetAudioStreamType(current_channel->getAudioChannel()->audioChannelType);
-			softcsa_audioDemux->Start();
-			audioDecoder->Start();
-		}
-		if (video_pid) {
-			softcsa_videoDemux->Start();
-			videoDecoder->Start(0, pcr_pid, video_pid);
-		}
-	}
-#if ENABLE_PIP
-	else {
-		int pip = decoder_index - 1;
-		if (pip >= (int)(sizeof(pipVideoDecoder)/sizeof(pipVideoDecoder[0]))) {
-			printf("[softcsa] softcsaRebindDecoderToDvrDemux: decoder_index=%d out of range\n", decoder_index);
-			return -1;
-		}
-		if (!pipVideoDecoder[pip]) {
-			printf("[softcsa] softcsaRebindDecoderToDvrDemux: pip=%d not opened\n", pip);
-			return -1;
-		}
-
-		CZapitChannel *channel = NULL;
-		if (pip_channel_id[pip])
-			channel = CServiceManager::getInstance()->FindChannel(pip_channel_id[pip]);
-		if (!channel) {
-			printf("[softcsa] softcsaRebindDecoderToDvrDemux: no channel for pip=%d\n", pip);
-			return -1;
-		}
-
-		pipVideoDecoder[pip]->Stop(false);
-		if (pipAudioDecoder[pip])
-			pipAudioDecoder[pip]->Stop();
-
-		if (pipVideoDemux[pip])
-			pipVideoDemux[pip]->Stop();
-		if (pipAudioDemux[pip])
-			pipAudioDemux[pip]->Stop();
-
-		/* Keep cDemux unit at the PiP's natural index (pip+1) so HAL
-		 * pesFilter routes to decoder slot 1..3. SetSource redirects
-		 * that unit's physical demux device to the DVR loopback. The
-		 * cDemux pointers stay stable across the source flip.
-		 *
-		 * markSourceInitialized prevents HAL _open from running its
-		 * DMX_SET_SOURCE=FRONT0+devnum on the DVR-bound device. */
-		int pip_unit = pip + 1;
-		cDemux::markSourceInitialized(dvr_demux_unit);
-		cDemux::SetSource(pip_unit, dvr_demux_unit);
-
-		if (!pipVideoDemux[pip])
-			pipVideoDemux[pip] = new cDemux(pip_unit);
-		pipVideoDemux[pip]->Open(DMX_VIDEO_CHANNEL);
-		if (!pipAudioDemux[pip])
-			pipAudioDemux[pip] = new cDemux(pip_unit);
-		pipAudioDemux[pip]->Open(DMX_AUDIO_CHANNEL);
-
-		pipVideoDecoder[pip]->SetStreamType((VIDEO_FORMAT)channel->type);
-		pipVideoDemux[pip]->pesFilter(channel->getVideoPid());
-
-		if (channel->getAudioChannel() && pipAudioDecoder[pip]) {
-			pipAudioDecoder[pip]->SetStreamType(channel->getAudioChannel()->audioChannelType);
-			pipAudioDemux[pip]->pesFilter(channel->getAudioPid());
-		}
-
-		/* dvr_demux_slot already set DVR<unit> on the device-node;
-		 * persistent across fd cycles. See main-decoder branch. */
-		printf("[softcsa] softcsaRebindDecoderToDvrDemux: pip%d decode demux%d src=DVR%d\n",
-		       pip, dvr_demux_unit, dvr_demux_unit);
-
-		unsigned long bufsz = 1024 * 1024;
-		if (pipVideoDemux[pip] && pipVideoDemux[pip]->getFD() >= 0)
-			ioctl(pipVideoDemux[pip]->getFD(), DMX_SET_BUFFER_SIZE, bufsz);
-		if (pipAudioDemux[pip] && pipAudioDemux[pip]->getFD() >= 0)
-			ioctl(pipAudioDemux[pip]->getFD(), DMX_SET_BUFFER_SIZE, bufsz);
-
-		/* Same handoff as the main-decoder branch: caller starts the
-		 * tap reader and runs the optional wait/buffer-fill before
-		 * binding the PiP hardware decoder. */
-		if (ready_for_data)
-			ready_for_data(adapter, dvr_demux_unit);
-
-		pipVideoDemux[pip]->Start();
-		pipVideoDecoder[pip]->Start(0, channel->getPcrPid(), channel->getVideoPid());
-
-		if (channel->getAudioChannel() && pipAudioDecoder[pip]) {
-			pipAudioDemux[pip]->Start();
-			pipAudioDecoder[pip]->Start();
-		}
-	}
-#else
-	else {
-		printf("[softcsa] softcsaRebindDecoderToDvrDemux: decoder_index=%d but PiP not enabled\n", decoder_index);
-		return -1;
-	}
-#endif
-	return 0;
-}
-
-/* Deactivate the DVR loopback: stop decoders, destroy the DVR-bound
- * demuxes, build fresh ones against the FRONT-source demux unit
- * (ordinary live TV), reapply PIDs, Start decoders. */
-int CZapit::softcsaRebindDecoderToFrontDemux(int decoder_index, bool skip_decoder_start)
-{
-	OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> _zlock(zapit_mutex);
-
-	if (decoder_index == 0) {
-		if (!current_channel) {
-			printf("[softcsa] softcsaRebindDecoderToFrontDemux: no current_channel\n");
-			return -1;
-		}
-
-		videoDecoder->Stop(false);
-		audioDecoder->Stop();
-
-		/* Pause the SoftCSA decoder demuxes; do not destroy them. */
-		if (softcsa_videoDemux) softcsa_videoDemux->Stop();
-		if (softcsa_audioDemux) softcsa_audioDemux->Stop();
-		if (softcsa_pcrDemux)   softcsa_pcrDemux->Stop();
-
-		unsigned short pcr_pid   = current_channel->getPcrPid();
-		unsigned short audio_pid = current_channel->getAudioPid();
-		unsigned short video_pid = (currentMode & TV_MODE) ? current_channel->getVideoPid() : 0;
-
-		if (video_pid && (pcr_pid == 0x1FFF))
-			pcr_pid = video_pid;
-
-		videoDecoder->SetStreamType((VIDEO_FORMAT)current_channel->type);
-		if (pcr_pid)   pcrDemux->pesFilter(pcr_pid);
-		if (audio_pid) audioDemux->pesFilter(audio_pid);
-		if (video_pid) videoDemux->pesFilter(video_pid);
-
-		if (!skip_decoder_start) {
-			if (pcr_pid)   pcrDemux->Start();
-			if (audio_pid) {
-				SetAudioStreamType(current_channel->getAudioChannel()->audioChannelType);
-				audioDemux->Start();
-				audioDecoder->Start();
-			}
-			if (video_pid) {
-				videoDemux->Start();
-				videoDecoder->Start(0, pcr_pid, video_pid);
-			}
-		}
-	}
-#if ENABLE_PIP
-	else {
-		int pip = decoder_index - 1;
-		if (pip >= (int)(sizeof(pipVideoDecoder)/sizeof(pipVideoDecoder[0]))) {
-			printf("[softcsa] softcsaRebindDecoderToFrontDemux: decoder_index=%d out of range\n", decoder_index);
-			return -1;
-		}
-		if (!pipVideoDecoder[pip]) {
-			printf("[softcsa] softcsaRebindDecoderToFrontDemux: pip=%d not opened\n", pip);
-			return -1;
-		}
-
-		CZapitChannel *channel = NULL;
-		if (pip_channel_id[pip])
-			channel = CServiceManager::getInstance()->FindChannel(pip_channel_id[pip]);
-		if (!channel) {
-			printf("[softcsa] softcsaRebindDecoderToFrontDemux: no channel for pip=%d\n", pip);
-			return -1;
-		}
-
-		pipVideoDecoder[pip]->Stop(false);
-		if (pipAudioDecoder[pip])
-			pipAudioDecoder[pip]->Stop();
-
-		if (pipVideoDemux[pip])
-			pipVideoDemux[pip]->Stop();
-		if (pipAudioDemux[pip])
-			pipAudioDemux[pip]->Stop();
-
-		/* dnum = pip + 1 mirrors OpenPip. Restore that unit's
-		 * physical-device mapping to the PiP frontend. cDemux pointers
-		 * stay stable across the source flip. */
-		int dnum = pip + 1;
-		int fe_num = (pip_fe[pip] != NULL) ? pip_fe[pip]->getNumber() : 0;
-		cDemux::SetSource(dnum, fe_num);
-
-		if (!pipVideoDemux[pip])
-			pipVideoDemux[pip] = new cDemux(dnum);
-		pipVideoDemux[pip]->Open(DMX_VIDEO_CHANNEL);
-		if (!pipAudioDemux[pip])
-			pipAudioDemux[pip] = new cDemux(dnum);
-		pipAudioDemux[pip]->Open(DMX_AUDIO_CHANNEL);
-
-		pipVideoDecoder[pip]->SetStreamType((VIDEO_FORMAT)channel->type);
-		pipVideoDemux[pip]->pesFilter(channel->getVideoPid());
-
-		if (channel->getAudioChannel() && pipAudioDecoder[pip]) {
-			pipAudioDecoder[pip]->SetStreamType(channel->getAudioChannel()->audioChannelType);
-			pipAudioDemux[pip]->pesFilter(channel->getAudioPid());
-		}
-
-		/* HAL init[] is sticky; a prior DVR-bound source stays unless
-		 * FRONT is re-set explicitly. */
-		int front_src = (int)DMX_SOURCE_FRONT0 + fe_num;
-		if (pipVideoDemux[pip] && pipVideoDemux[pip]->getFD() >= 0
-		    && ioctl(pipVideoDemux[pip]->getFD(), DMX_SET_SOURCE, &front_src) < 0)
-			printf("[softcsa] softcsaRebindDecoderToFrontDemux: pip video DMX_SET_SOURCE FRONT%d failed: %s\n",
-			       fe_num, strerror(errno));
-		if (pipAudioDemux[pip] && pipAudioDemux[pip]->getFD() >= 0
-		    && ioctl(pipAudioDemux[pip]->getFD(), DMX_SET_SOURCE, &front_src) < 0)
-			printf("[softcsa] softcsaRebindDecoderToFrontDemux: pip audio DMX_SET_SOURCE FRONT%d failed: %s\n",
-			       fe_num, strerror(errno));
-
-		if (!skip_decoder_start) {
-			pipVideoDemux[pip]->Start();
-			pipVideoDecoder[pip]->Start(0, channel->getPcrPid(), channel->getVideoPid());
-			if (channel->getAudioChannel() && pipAudioDecoder[pip]) {
-				pipAudioDemux[pip]->Start();
-				pipAudioDecoder[pip]->Start();
-			}
-		}
-	}
-#else
-	else {
-		printf("[softcsa] softcsaRebindDecoderToFrontDemux: decoder_index=%d but PiP not enabled\n", decoder_index);
-		return -1;
-	}
-#endif
-	return 0;
-}
-
-bool CZapit::handlePmtUpdateInPlace(unsigned char *buf, int len)
-{
-	OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> _zlock(zapit_mutex);
-
-	if (!current_channel)
-		return false;
-
-	t_channel_id chid = current_channel->getChannelID();
-
-	/* Phase 1: snapshot pre-state, parse buffer, snapshot post-state */
-	PmtSnapshot old_snap = snapshotChannel(current_channel);
-
-	CPmt pmt;
-	if (!pmt.ParseFromBuffer(current_channel, buf, len)) {
-		printf("[zapit] handlePmtUpdateInPlace: ParseFromBuffer failed, falling back\n");
-		return false;
-	}
-
-	PmtSnapshot new_snap = snapshotChannel(current_channel);
-
-	/* Spurious / duplicate section: same version. Just re-arm and bail. */
-	if (new_snap.pmt_version == old_snap.pmt_version) {
-		printf("[zapit] handlePmtUpdateInPlace: spurious section (same version 0x%x), re-arming filter only\n",
-		       new_snap.pmt_version);
-		if (pmt_set_update_filter(current_channel, &pmt_update_fd) != 0) {
-			printf("[zapit] handlePmtUpdateInPlace: re-arm failed (spurious path)\n");
-			pmt_update_fd = -1;
-		}
-		return true;
-	}
-
-	/* Codec change: would require Decoder restart. Out of scope, fall back. */
-	if (new_snap.video_type != old_snap.video_type
-	    || new_snap.audio_type != old_snap.audio_type) {
-		printf("[zapit] handlePmtUpdateInPlace: codec change (video %d->%d, audio %d->%d), falling back\n",
-		       old_snap.video_type, new_snap.video_type,
-		       old_snap.audio_type, new_snap.audio_type);
-		restoreChannel(current_channel, old_snap);
-		return false;
-	}
-
-	/* Defective PMT (no audio + no video). Refuse to commit. */
-	if (new_snap.vpid == 0 && new_snap.apid == 0) {
-		printf("[zapit] handlePmtUpdateInPlace: corrupt PMT (no vpid/apid), falling back\n");
-		restoreChannel(current_channel, old_snap);
-		return false;
-	}
-
-	bool pids_changed = (new_snap.vpid != old_snap.vpid)
-	                 || (new_snap.apid != old_snap.apid)
-	                 || (new_snap.pcr  != old_snap.pcr);
-
-	printf("[zapit] handlePmtUpdateInPlace: ch=%llx version 0x%x->0x%x vpid 0x%x->0x%x apid 0x%x->0x%x pcr 0x%x->0x%x ecm_pids %zu->%zu\n",
-	       (unsigned long long)chid,
-	       old_snap.pmt_version, new_snap.pmt_version,
-	       old_snap.vpid, new_snap.vpid,
-	       old_snap.apid, new_snap.apid,
-	       old_snap.pcr,  new_snap.pcr,
-	       old_snap.ecm_pids.size(), new_snap.ecm_pids.size());
-
-	/* Phase 2: channel state is already committed by ParseFromBuffer. */
-
-	/* Phase 3: per-session OSCam CAPMT_UPDATE + bookkeeping */
-	CSoftCSAManager *mgr = CSoftCSAManager::getInstance();
-	std::vector<uint32_t> active_sids = mgr->getActiveSessionsForChannel(chid);
-	if (active_sids.empty()) {
-		printf("[zapit] handlePmtUpdateInPlace: active_sids empty, no per-session work\n");
-	}
-
-	for (uint32_t sid : active_sids) {
-		(void)sendCapmtUpdateForSession(current_channel, sid);
-		mgr->setDecoderPids(sid, new_snap.vpid, new_snap.apid, new_snap.pcr);
-		mgr->replaceSessionPids(sid, new_snap.all_pids);
-	}
-
-	/* Phase 4: LIVE / PIP softcsa demux pesFilter -- only if PIDs changed. */
-	bool has_live_active = false;
-	for (uint32_t sid : active_sids) {
-		if (mgr->isPassiveSession(sid))
-			continue;
-		if (mgr->getSessionType(sid) == SOFTCSA_SESSION_LIVE) {
-			has_live_active = true;
-			break;
-		}
-	}
-
-	if (pids_changed && playing && has_live_active) {
-		if (softcsa_videoDemux && new_snap.vpid) {
-			if (!softcsa_videoDemux->pesFilter(new_snap.vpid))
-				printf("[zapit] handlePmtUpdateInPlace: softcsa_videoDemux pesFilter 0x%x failed\n",
-				       new_snap.vpid);
-		}
-		if (softcsa_audioDemux && new_snap.apid) {
-			if (!softcsa_audioDemux->pesFilter(new_snap.apid))
-				printf("[zapit] handlePmtUpdateInPlace: softcsa_audioDemux pesFilter 0x%x failed\n",
-				       new_snap.apid);
-		}
-		if (softcsa_pcrDemux && new_snap.pcr) {
-			uint16_t pcr = new_snap.pcr;
-			if (pcr == 0x1FFF) pcr = new_snap.vpid;
-			if (pcr && !softcsa_pcrDemux->pesFilter(pcr))
-				printf("[zapit] handlePmtUpdateInPlace: softcsa_pcrDemux pesFilter 0x%x failed\n",
-				       pcr);
-		}
-	}
-
-#if ENABLE_PIP
-	if (pids_changed) {
-		for (uint32_t sid : active_sids) {
-			if (mgr->isPassiveSession(sid))
-				continue;
-			if (mgr->getSessionType(sid) != SOFTCSA_SESSION_PIP)
-				continue;
-			int idx = mgr->getPipDevIndex(sid);
-			if (idx < 0
-			    || idx >= (int)(sizeof(pipVideoDemux)/sizeof(pipVideoDemux[0])))
-				continue;
-			/* PIP shares pipVideoDemux/pipAudioDemux arrays with the
-			 * non-softcsa path; SetSource via softcsaRebindDecoderToDvrDemux
-			 * pip-branch routes them to the dvr-loopback. pesFilter
-			 * reconfigure on those existing fds is the same as on
-			 * softcsa_*Demux for LIVE. */
-			if (pipVideoDemux[idx] && new_snap.vpid)
-				pipVideoDemux[idx]->pesFilter(new_snap.vpid);
-			if (pipAudioDemux[idx] && new_snap.apid)
-				pipAudioDemux[idx]->pesFilter(new_snap.apid);
-		}
-	}
-#endif
-
-	/* Phase 5: re-arm pmt_update_fd on the new PMT version. */
-	if (pmt_set_update_filter(current_channel, &pmt_update_fd) != 0) {
-		printf("[zapit] handlePmtUpdateInPlace: re-arm failed, disabling pmt_update_fd\n");
-		pmt_update_fd = -1;
-	}
-
-	/* Phase 6: notify subscribers */
-	SendEvent(CZapitClient::EVT_PMT_CHANGED, &chid, sizeof(chid));
-
-	return true;
-}
-#endif
 
 bool CZapit::StopPlayBack(bool send_pmt, bool blank)
 {
 	INFO("standby %d playing %d forced %d send_pmt %d", standby, playing, playbackStopForced, send_pmt);
-#ifdef HAVE_SOFTCSA
-	OpenThreads::ScopedLock<OpenThreads::ReentrantMutex> _zlock(zapit_mutex);
-	/* Paired with CCamManager::Stop below: tearing LIVE down without
-	 * the CAM stop strands a same-channel RECORD that key-copies from it. */
-	if (send_pmt && current_channel) {
-		SoftCSAStopResult sr = CSoftCSAManager::getInstance()->stopSession(
-			current_channel->getChannelID(), SOFTCSA_SESSION_LIVE);
-		for (auto &sn : sr.dvbapi_stops)
-			sendDvbapiSessionStop(current_channel, sn.session_id, sn.capmt_demux, sn.capmt_ca_mask);
-	}
-#endif
 	if(send_pmt)
 		CCamManager::getInstance()->Stop(live_channel_id, CCamManager::PLAY);
 
@@ -3556,11 +2875,6 @@ void CZapit::enterStandby(void)
 	SaveSettings(true);
 	SaveAudioMap();
 	SaveVolumeMap();
-#ifdef HAVE_SOFTCSA
-	/* Drain LIVE attachments before StopPlayBack so the FRONT-rebind
-	 * does not briefly start the decoder during standby. */
-	CSoftCSAManager::getInstance()->enterStandbyTeardown();
-#endif
 	StopPlayBack(true);
 #if ENABLE_PIP
 	for (unsigned i=0; i < (unsigned int) g_info.hw_caps->pip_devs; i++)
@@ -3799,17 +3113,6 @@ bool CZapit::Start(Z_start_arg *ZapStart_arg)
 
 	ca->Start();
 
-#ifdef HAVE_SOFTCSA
-	{
-		static CDvbApiClient *dvbapi_client = NULL;
-		if (!dvbapi_client) {
-			dvbapi_client = new CDvbApiClient();
-			dvbapi_client->setManager(CSoftCSAManager::getInstance());
-			CCamManager_SetDvbApiClient(dvbapi_client);
-			printf("[zapit] SoftCSA: dvbapi client ready (lazy connect)\n");
-		}
-	}
-#endif
 
 	eventServer = new CEventServer;
 	if (!zapit_server.prepare(ZAPIT_UDS_NAME)) {
@@ -3875,21 +3178,6 @@ void CZapit::run()
 			unsigned char buf[4096];
 			int ret = pmtDemux->Read(buf, 4095, 10);
 			if (ret > 0) {
-#ifdef HAVE_SOFTCSA
-				bool handled_by_in_place = false;
-				if (current_channel
-				    && current_channel->scrambled
-				    && !current_channel->bUseCI
-				    && CSoftCSAManager::getInstance()->hasAnyRunningSession(
-				           current_channel->getChannelID())) {
-					handled_by_in_place = handlePmtUpdateInPlace(buf, ret);
-				}
-				if (handled_by_in_place) {
-					/* SendEvent already issued inside handlePmtUpdateInPlace;
-					 * legacy block below is the fallback for non-SoftCSA
-					 * channels and hard-fail returns from the handler. */
-				} else
-#endif
 				{
 				pmt_stop_update_filter(&pmt_update_fd);
 				printf("[zapit] pmt updated, sid 0x%x new version 0x%x\n", (buf[3] << 8) + buf[4], (buf[5] >> 1) & 0x1F);

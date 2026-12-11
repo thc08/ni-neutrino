@@ -303,37 +303,6 @@ class CZapit : public OpenThreads::Thread
 		bool StartPip(const t_channel_id channel_id, int pip = 0);
 		bool StopPip(int pip = 0);
 #endif
-#ifdef HAVE_SOFTCSA
-		/* Stop the decoders for decoder_index (0=main, 1..2=PiP), destroy the
-		 * existing demuxes, construct fresh ones bound to dvr_demux_unit on
-		 * adapter (which the caller has configured with DMX_SOURCE_DVR<n>),
-		 * re-apply PIDs from current_channel / pip_channel_id, and Start.
-		 * cVideo/cAudio wrapper instances are NOT destroyed. Returns 0 on success. */
-		/* ready_for_data is invoked between filter setup and demux/decoder
-		 * start. Caller uses it to start the tap reader (so descrambled
-		 * bytes begin flowing into the DVR loopback) and optionally wait
-		 * for the first byte plus a buffer-fill sleep -- the anti-race
-		 * for "decoder Start before any data is buffered" PTS=0 stalls. */
-		int softcsaRebindDecoderToDvrDemux(int decoder_index, int adapter, int dvr_demux_unit,
-		                                   std::function<void(int /*adapter*/, int /*dvr_demux_unit*/)> ready_for_data);
-		/* Inverse: Stop, destroy the DVR-bound demuxes, construct fresh ones
-		 * against the default FRONT-source demux unit, re-apply PIDs, Start.
-		 * Returns 0 on success. */
-		int softcsaRebindDecoderToFrontDemux(int decoder_index, bool skip_decoder_start = false);
-		/* Scoped in-place PMT-update handler: re-parses the PMT section
-		 * already in the run-loop's buffer, diffs against the current
-		 * channel state, dispatches CAPMT_UPDATE per active session,
-		 * updates softcsa_*Demux/pipVideoDemux/pipAudioDemux pesFilter
-		 * if PIDs changed, and re-arms the version-filter on pmtDemux.
-		 * Avoids the vendor-PidChannel alloc/free in CPmt::Read /
-		 * pmtDemux->Stop+sectionFilter cycle that races with vendor
-		 * Timebase_SetSettings during active recording.
-		 *
-		 * Returns false if a phase-1 sanity check or unsupported case
-		 * (corrupt section, A/V codec change) is detected; the caller
-		 * falls back to the legacy ZapIt(force) | SendPMT(true) path. */
-		bool handlePmtUpdateInPlace(unsigned char *buf, int len);
-#endif
 		void Lock() { mutex.lock(); }
 		void Unlock() { mutex.unlock(); }
 		void EnablePlayback(bool enable) { playbackStopForced = !enable; }

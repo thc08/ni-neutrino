@@ -34,95 +34,7 @@
 #include <dvbsi++/program_map_section.h>
 #include <dvbsi++/ca_program_map_section.h>
 
-#ifdef HAVE_SOFTCSA
-#include "dvbapi_client.h"
-#include <driver/softcsa/softcsa_config.h>
-#include <driver/softcsa/softcsa_manager.h>
-#include <system/helpers.h> /* getpidof */
 
-/* CDvbApiClient singleton, initialized from zapit.cpp */
-static CDvbApiClient *dvbapi_client = NULL;
-
-bool oscam_family_running()
-{
-	/* Detect the running CA daemon by process name; only these speak
-	 * DVBAPI v3. Process detection avoids sending anything to an
-	 * incompatible daemon. */
-	static const char *family[] = { "oscam", "ncam", "doscam", "osmod" };
-	for (size_t i = 0; i < sizeof(family) / sizeof(family[0]); i++) {
-		if (getpidof(family[i]) > 0)
-			return true;
-	}
-	return false;
-}
-
-void CCamManager_SetDvbApiClient(CDvbApiClient *client)
-{
-	dvbapi_client = client;
-}
-#endif
-
-/* Once dvbapi_client has done the v3 handshake, oscam treats EVERY UDS
- * connection on /tmp/camd.socket as v3 (proto_version is a global,
- * re-assigned per poll-cycle in oscam's pfd2 setup). Legacy CCam sends
- * over CBasicClient have no 0xa5 marker and trigger oscam's
- * "malformed (no start)" path, desyncing that connection's reader.
- * Skip the four legacy CCam UDS call sites when dvbapi_client owns
- * oscam-side capmt; the hardware CI-CAM path via cCA::SendCAPMT is
- * unaffected. Defined unconditionally so non-SoftCSA boxes (Coolstream)
- * still see the symbol; returns false there. */
-static inline bool dvbapi_owns_uds()
-{
-#ifdef HAVE_SOFTCSA
-	/* Falls back to the classic sends as soon as a v3-capable daemon is
-	 * no longer running. */
-	return dvbapi_client && dvbapi_client->isConnected() && oscam_family_running();
-#else
-	return false;
-#endif
-}
-
-#ifdef HAVE_SOFTCSA
-/* Tap PID set for a SoftCSA session. LIVE/PIP need only what the HW
- * decoder consumes (video, every audio track, pcr, pmt). STREAM/RECORD
- * also need PAT, TDT, teletext and DVB subs so the descrambled stream
- * is byte-equivalent to the FTA path and clients can enumerate the
- * program.
- *
- * Centralised here: capmt::SetMode is the only path that runs on both
- * initial register and PMT-update force_update, so live, PiP, record,
- * and stream all get correct PID coverage without each hooking PMT
- * update events. */
-static void softcsaAddSessionPids(uint32_t session_id, CZapitChannel *channel,
-                                  SoftCSASessionType stype)
-{
-	if (channel->getVideoPid())
-		CSoftCSAManager::getInstance()->addPid(session_id, channel->getVideoPid());
-	for (unsigned char ai = 0; ai < channel->getAudioChannelCount(); ai++) {
-		CZapitAudioChannel *ac = channel->getAudioChannel(ai);
-		if (ac && ac->pid)
-			CSoftCSAManager::getInstance()->addPid(session_id, ac->pid);
-	}
-	if (channel->getPcrPid() && channel->getPcrPid() != channel->getVideoPid())
-		CSoftCSAManager::getInstance()->addPid(session_id, channel->getPcrPid());
-	if (channel->getPmtPid())
-		CSoftCSAManager::getInstance()->addPid(session_id, channel->getPmtPid());
-
-	if (stype == SOFTCSA_SESSION_STREAM || stype == SOFTCSA_SESSION_RECORD) {
-		CSoftCSAManager::getInstance()->addPid(session_id, 0x0000);  /* PAT */
-		CSoftCSAManager::getInstance()->addPid(session_id, 0x0014);  /* TDT */
-		if (channel->getTeletextPid())
-			CSoftCSAManager::getInstance()->addPid(session_id, channel->getTeletextPid());
-		for (int i = 0; i < (int)channel->getSubtitleCount(); i++) {
-			CZapitAbsSub *s = channel->getChannelSub(i);
-			if (s && s->thisSubType == CZapitAbsSub::DVB) {
-				CZapitDVBSub *sd = reinterpret_cast<CZapitDVBSub*>(s);
-				CSoftCSAManager::getInstance()->addPid(session_id, sd->pId);
-			}
-		}
-	}
-}
-#endif
 
 //#define DEBUG_CAPMT
 
@@ -216,23 +128,6 @@ bool CCam::makeCaPmt(CZapitChannel * channel, bool add_private, uint8_t list, co
 
 		capmt.injectDescriptor(tmp, false);
 
-#ifdef HAVE_SOFTCSA
-		/* v3 descriptors only for a v3-capable daemon; otherwise the
-		 * capmt stays byte-identical to a build without software
-		 * descrambling. */
-		if (oscam_family_running()) {
-			/* DVBAPI v3 descriptors */
-			tmp[0] = 0x83; /* adapter device */
-			tmp[1] = 0x01;
-			tmp[2] = 0x00; /* adapter_index */
-			capmt.injectDescriptor(tmp, false);
-
-			tmp[0] = 0x86; /* demux device */
-			tmp[1] = 0x01;
-			tmp[2] = (source_demux >= 0) ? (uint8_t)source_demux : 0x00;
-			capmt.injectDescriptor(tmp, false);
-		}
-#endif
 	}
 
 	calen = capmt.writeToBuffer(cabuf);
@@ -310,7 +205,6 @@ CCamManager * CCamManager::getInstance(void)
 
 void CCamManager::StopCam(t_channel_id channel_id, CCam *cam)
 {
-	if (!dvbapi_owns_uds())
 		cam->sendMessage(NULL, 0, false);
 	cam->sendCaPmt(channel_id, NULL, 0, CA_SLOT_TYPE_ALL);
 	channel_map.erase(channel_id);
@@ -471,7 +365,6 @@ bool CCamManager::SetMode(t_channel_id channel_id, enum runmode mode, bool start
 		/* Possibly beware stopping cam in case of overlapping timers on same channel */
 		if (newmask != oldmask)
 		{
-			if (!dvbapi_owns_uds())
 				cam->sendMessage(NULL, 0, false);
 		}
 		/* clean up channel_map with stopped record/stream/pip services NOT live-tv */
@@ -489,94 +382,8 @@ bool CCamManager::SetMode(t_channel_id channel_id, enum runmode mode, bool start
 		cam->setSource(source);
 		if(newmask != 0 && (!filter_channels || !channel->bUseCI)) {
 			INFO("\033[33m socket only\033[0m");
-			uint8_t softcsa_list = (channel_map.size() > 1) ? CCam::CAPMT_ADD : CCam::CAPMT_ONLY;
-			cam->makeCaPmt(channel, true, softcsa_list);
-#ifdef HAVE_SOFTCSA
-			/* Every scrambled non-CI channel is registered with oscam
-			 * via dvbapi v3. The runtime config only decides whether
-			 * the local SoftCSA engine runs (passive=false) or lies
-			 * dormant (passive=true). This keeps oscam's slot
-			 * bookkeeping consistent regardless of feature activation. */
-			if (start && channel->scrambled && !channel->bUseCI
-			    && (mode == PLAY || mode == RECORD || mode == PIP || mode == STREAM)
-			    && dvbapi_client && dvbapi_client->ensureConnected()) {
-				bool softcsa_passive = (CSoftCSAConfig::getInstance()->decide(channel)
-				                        == CSoftCSAConfig::DECISION_DENY);
-				SoftCSASessionType stype = (mode == RECORD) ? SOFTCSA_SESSION_RECORD :
-				                           (mode == STREAM) ? SOFTCSA_SESSION_STREAM :
-				                           (mode == PIP) ? SOFTCSA_SESSION_PIP : SOFTCSA_SESSION_LIVE;
-
-				/* 0x82 is a single descriptor byte, truncation is correct. */
-				uint8_t reg_ca_mask = (uint8_t)cam->getCaMask();
-
-				/* On drop+recreate the fresh CAPMT is treated as an
-				 * update unless we explicitly tear the old session down
-				 * first; without that, descrambling stays on stale slot
-				 * state and never restarts. Sibling-guard: the stop is
-				 * per-channel, so skip it when another session for this
-				 * channel still holds the slot alive. */
-				bool will_reuse = CSoftCSAManager::getInstance()->willReuseSession(
-					channel->getChannelID(), stype, source);
-				bool skip_resubscribe = false;
-				if (force_update && will_reuse) {
-					printf("[softcsa] force_update no-op: session for channel %llx unchanged, skipping capmt resend\n",
-					       (unsigned long long)channel->getChannelID());
-					skip_resubscribe = true;
-				} else if (!will_reuse) {
-					if (CSoftCSAManager::getInstance()->hasAnyRunningSession(channel->getChannelID())) {
-						printf("[softcsa] drop+recreate for channel %llx: sibling still active, skipping NOT_SELECTED\n",
-						       (unsigned long long)channel->getChannelID());
-					} else {
-						uint32_t old_sid = CSoftCSAManager::getInstance()->getSessionId(
-							channel->getChannelID(), stype);
-						if (old_sid != 0) {
-							int old_capmt_demux = CSoftCSAManager::getInstance()->getCapmtDemux(old_sid);
-							uint8_t old_ca_mask = CSoftCSAManager::getInstance()->getCapmtCaMask(old_sid);
-							sendDvbapiSessionStop(channel, old_sid, old_capmt_demux, old_ca_mask);
-						}
-					}
-				}
-
-				if (!skip_resubscribe) {
-					uint32_t session_id = CSoftCSAManager::getInstance()->registerSession(
-						channel->getChannelID(), stype,
-						0, source, reg_ca_mask, softcsa_passive);
-
-					if (mode == PIP)
-						CSoftCSAManager::getInstance()->setPipDevIndex(session_id, channel->getPipDemux() - 1);
-
-					/* Rebuild the CAPMT with the allocator-assigned
-					 * demux unit so register, stop, and resubscribe all
-					 * carry the same 0x86 byte. Otherwise the stop path's
-					 * secondary slot-match by demux_index misses the
-					 * register-time value and leaks subscriptions on the
-					 * key server. */
-					int capmt_demux = CSoftCSAManager::getInstance()->getCapmtDemux(session_id);
-					if (capmt_demux < 0)
-						capmt_demux = (source >= 0) ? source : 0;
-					int saved_source = cam->getSource();
-					cam->setSource(capmt_demux);
-					cam->makeCaPmt(channel, true, softcsa_list);
-					cam->setSource(saved_source);
-
-					softcsaAddSessionPids(session_id, channel, stype);
-
-					CSoftCSAManager::getInstance()->setDecoderPids(session_id,
-						channel->getVideoPid(),
-						channel->getAudioPid(),
-						channel->getPcrPid());
-
-					CSoftCSAManager::getInstance()->setDecoderTypes(session_id,
-						channel->type,
-						channel->getAudioChannel() ? channel->getAudioChannel()->audioChannelType : 0);
-
-					if (!dvbapi_client->sendCaPmt(cam->getBuffer(), cam->getLength(),
-					                              session_id))
-						printf("[softcsa] sendCaPmt failed for channel %llx\n",
-						       (unsigned long long)channel->getChannelID());
-				}
-			} else
-#endif
+			uint8_t list = (channel_map.size() > 1) ? CCam::CAPMT_ADD : CCam::CAPMT_ONLY;
+			cam->makeCaPmt(channel, true, list);
 			if (!dvbapi_owns_uds())
 				cam->setCaPmt(true);
 #if 0
@@ -600,67 +407,6 @@ bool CCamManager::SetMode(t_channel_id channel_id, enum runmode mode, bool start
 	// CI
 	if(oldmask == newmask) {
 		INFO("\033[33m (oldmask == newmask)\033[0m");
-#ifdef HAVE_SOFTCSA
-		/* Same-channel fallback: mask unchanged because a subscription
-		 * on this frontend already exists. Register the new mode in
-		 * SoftCSA and -- if no LIVE session can share its keys -- send
-		 * a fresh CAPMT to OSCam. force_update means the mask-change
-		 * branch above already did this; skip to avoid a double-register. */
-		if (start && channel->scrambled && !channel->bUseCI
-		    && dvbapi_client && dvbapi_client->ensureConnected()
-		    && !force_update) {
-			bool softcsa_passive = (CSoftCSAConfig::getInstance()->decide(channel)
-			                        == CSoftCSAConfig::DECISION_DENY);
-			SoftCSASessionType stype = (mode == RECORD) ? SOFTCSA_SESSION_RECORD
-			                         : (mode == STREAM) ? SOFTCSA_SESSION_STREAM
-			                         : (mode == PIP)    ? SOFTCSA_SESSION_PIP
-			                                            : SOFTCSA_SESSION_LIVE;
-
-			uint8_t reg_ca_mask = (uint8_t)cam->getCaMask();
-			uint32_t session_id = CSoftCSAManager::getInstance()->registerSession(
-				channel->getChannelID(), stype,
-				0 /* adapter */, source, reg_ca_mask, softcsa_passive);
-
-			if (mode == PIP)
-				CSoftCSAManager::getInstance()->setPipDevIndex(session_id, channel->getPipDemux() - 1);
-
-			softcsaAddSessionPids(session_id, channel, stype);
-
-			CSoftCSAManager::getInstance()->setDecoderPids(session_id,
-				channel->getVideoPid(),
-				channel->getAudioPid(),
-				channel->getPcrPid());
-
-			CSoftCSAManager::getInstance()->setDecoderTypes(session_id,
-				channel->type,
-				channel->getAudioChannel() ? channel->getAudioChannel()->audioChannelType : 0);
-
-			/* No sibling to key-copy from: subscribe directly. Always
-			 * CAPMT_ADD so an in-flight recording/stream on another SID
-			 * survives even when channel_map only has this entry. */
-			if (!CSoftCSAManager::getInstance()->hasAnyRunningSession(channel->getChannelID())) {
-				int capmt_demux = CSoftCSAManager::getInstance()->getCapmtDemux(session_id);
-				if (capmt_demux < 0)
-					capmt_demux = (source >= 0) ? source : 0;
-				int saved_source = cam->getSource();
-				cam->setSource(capmt_demux);
-				cam->makeCaPmt(channel, true, CCam::CAPMT_ADD);
-				cam->setSource(saved_source);
-				if (!dvbapi_client->sendCaPmt(cam->getBuffer(), cam->getLength(),
-				                              session_id)) {
-					const char *kind = (mode == RECORD) ? "record"
-					                 : (mode == PIP)    ? "pip"
-					                 : (mode == STREAM) ? "stream"
-					                                    : "live";
-					printf("[softcsa] sendCaPmt (%s-only) failed for channel %llx\n",
-					       kind, (unsigned long long)channel->getChannelID());
-					/* CAPMT never reached OSCam, no NOT_SELECTED needed. */
-					CSoftCSAManager::getInstance()->stopSession(
-						channel->getChannelID(), stype);
-				}
-			}
-		}
-#endif
 		if (mode) {
 			if(start) {
 #if 0
@@ -706,22 +452,7 @@ bool CCamManager::SetMode(t_channel_id channel_id, enum runmode mode, bool start
 
 		/* don't use StopCam() here: ci-cam needs the real mode stop */
 		cam->sendCaPmt(channel->getChannelID(), NULL, 0, CA_SLOT_TYPE_CI, channel->scrambled, channel->camap, mode, start);
-		if (!dvbapi_owns_uds())
 			cam->sendMessage(NULL, 0, false);
-#ifdef HAVE_SOFTCSA
-		/* Retain channel_map entry + cam while a SoftCSA RECORD/STREAM
-		 * sibling on this channel still keeps OSCam descrambling. Without
-		 * it, the next CAPMT for an unrelated channel goes out as
-		 * CAPMT_ONLY (channel_map.size() == 1), which OSCam interprets
-		 * as "replace the existing Demuxer's content" -- ending
-		 * descrambling for the orphaned sibling on the same slot. The
-		 * cam object stays alive; when the sibling later stops via the
-		 * RECORD/STREAM teardown path, that branch erases the entry. */
-		if (CSoftCSAManager::getInstance()->hasAnyRunningSession(channel_id)) {
-			printf("[capmt] newmask==0 for channel %llx: SoftCSA sibling still active, retaining cam to preserve OSCam Demuxer\n",
-			       (unsigned long long)channel_id);
-		} else
-#endif
 		{
 			channel_map.erase(channel_id);
 			delete cam;
@@ -819,31 +550,6 @@ bool CCamManager::SetMode(t_channel_id channel_id, enum runmode mode, bool start
 	return true;
 }
 
-#ifdef HAVE_SOFTCSA
-void sendDvbapiSessionStop(CZapitChannel *channel, uint32_t session_id, int capmt_demux, uint8_t capmt_ca_mask)
-{
-	if (!dvbapi_client || !dvbapi_client->isConnected() || !channel)
-		return;
-
-	CCam tmp;
-	tmp.setCaMask(capmt_ca_mask);
-	/* Explicit floor: a broken allocation (-1) must not rely on
-	 * makeCaPmt's implicit 0x00 truncation for the 0x86 byte. */
-	if (capmt_demux < 0)
-		capmt_demux = 0;
-	tmp.setSource(capmt_demux);
-	if (!tmp.makeCaPmt(channel, true, CCam::CAPMT_ADD, CaIdVector(), 0x04)) {
-		printf("[softcsa] sendDvbapiSessionStop: makeCaPmt failed for session %u (no raw PMT?)\n", session_id);
-		return;
-	}
-
-	if (!dvbapi_client->sendCaPmt(tmp.getBuffer(), tmp.getLength(), session_id))
-		printf("[softcsa] sendDvbapiSessionStop: failed for session %u\n", session_id);
-	else
-		printf("[softcsa] sendDvbapiSessionStop: NOT_SELECTED sent for session %u (dmx %d)\n",
-		       session_id, capmt_demux);
-}
-#endif
 
 void CCamManager::SetCITuner(int tuner)
 {
@@ -854,42 +560,3 @@ void CCamManager::SetCITuner(int tuner)
 #endif
 }
 
-#ifdef HAVE_SOFTCSA
-bool sendCapmtUpdateForSession(CZapitChannel *channel, uint32_t session_id)
-{
-	if (!channel || session_id == 0)
-		return false;
-	if (!dvbapi_client || !dvbapi_client->ensureConnected())
-		return false;
-
-	CSoftCSAManager *mgr = CSoftCSAManager::getInstance();
-	int capmt_demux = mgr->getCapmtDemux(session_id);
-	if (capmt_demux < 0)
-		capmt_demux = 0;
-	uint8_t ca_mask = mgr->getCapmtCaMask(session_id);
-
-	CCam cam;
-	cam.setCaMask(ca_mask);
-	cam.setSource(capmt_demux);
-	/* CAPMT_UPDATE (0x05) per dvbapi v3: same APDU framing as
-	 * CAPMT_ONLY/CAPMT_ADD, only the list_management byte differs.
-	 * OSCam compares the new ECM-PID list to its current state and
-	 * adds/removes ECM filters in-place without dropping CWs. */
-	if (!cam.makeCaPmt(channel, true, CCam::CAPMT_UPDATE)) {
-		printf("[softcsa] CAPMT_UPDATE makeCaPmt failed for channel %llx session %u (no raw PMT?)\n",
-		       (unsigned long long)channel->getChannelID(), session_id);
-		return false;
-	}
-
-	if (!dvbapi_client->sendCaPmt(cam.getBuffer(), cam.getLength(), session_id)) {
-		printf("[softcsa] CAPMT_UPDATE send failed for channel %llx session %u\n",
-		       (unsigned long long)channel->getChannelID(), session_id);
-		return false;
-	}
-
-	printf("[softcsa] CAPMT_UPDATE sent: channel %llx session %u demux=%d ca_mask=0x%02x\n",
-	       (unsigned long long)channel->getChannelID(), session_id,
-	       capmt_demux, ca_mask);
-	return true;
-}
-#endif
