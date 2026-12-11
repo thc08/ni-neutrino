@@ -126,23 +126,6 @@ class CCamManager
 
 };
 
-#ifdef HAVE_SOFTCSA
-void sendDvbapiSessionStop(CZapitChannel *channel, uint32_t session_id, int capmt_demux, uint8_t capmt_ca_mask);
 
-/* True when a CA daemon that speaks DVBAPI v3 is running. Anything else
- * must get neither the handshake probe nor the v3 capmt descriptors. */
-bool oscam_family_running();
-#endif
-
-#ifdef HAVE_SOFTCSA
-/* Sends a CAPMT with list_management = 0x05 (UPDATE) for an existing
- * dvbapi v3 session. Used by CZapit::handlePmtUpdateInPlace to push
- * a PMT-version-bump (and possibly new ECM PIDs) without tearing the
- * session down and recreating it. The session_id, ca_mask and
- * capmt_demux byte are looked up from CSoftCSAManager. Returns false
- * if the channel has no raw PMT, the session is unknown, or the
- * dvbapi socket write failed; callers may discard the bool. */
-bool sendCapmtUpdateForSession(CZapitChannel *channel, uint32_t session_id);
-#endif
 
 #endif /* __capmt_h__ */
