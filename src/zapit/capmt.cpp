@@ -384,8 +384,7 @@ bool CCamManager::SetMode(t_channel_id channel_id, enum runmode mode, bool start
 			INFO("\033[33m socket only\033[0m");
 			uint8_t list = (channel_map.size() > 1) ? CCam::CAPMT_ADD : CCam::CAPMT_ONLY;
 			cam->makeCaPmt(channel, true, list);
-			if (!dvbapi_owns_uds())
-				cam->setCaPmt(true);
+			cam->setCaPmt(true);
 #if 0
 			// CI
 			CaIdVector caids;
